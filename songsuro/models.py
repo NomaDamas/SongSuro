@@ -1,181 +1,222 @@
 import numpy as np
 import torch
-import torchaudio
-from torch import nn
+import torch.nn.functional as F
 import pytorch_lightning as pl
 
+from songsuro.autoencoder.models import Autoencoder
 from songsuro.condition.model import ConditionalEncoder
 from songsuro.diffusion.model import Denoiser
-from songsuro.autoencoder.models import Autoencoder
 
 
 class Songsuro(pl.LightningModule):
 	def __init__(
 		self,
-		latent_dim,
-		condition_dim,
+		latent_dim: int,
+		condition_dim: int,
 		autoencoder_checkpoint_path: str,
 		noise_schedule=np.linspace(1e-4, 0.05, 50),
 		optimizer_betas=(0.8, 0.99),
-		prior_lambda: float = 0.8,
-		contrastive_lambda: float = 1.0,
+		prior_lambda: float = 0.5,
+		learning_rate: float = 2e-4,
 	):
 		super().__init__()
-		self.autoencoder = Autoencoder()
-		self.autoencoder.load_state_dict(
-			torch.load(autoencoder_checkpoint_path, weights_only=True)
-		)
-		self.autoencoder.eval()
-
-		self.max_step_size = len(noise_schedule)
-		self.noise_schedule = noise_schedule  # beta_t
-		self.noise_level = torch.Tensor(
-			np.cumprod(1 - noise_schedule).astype(np.float32)
-		)  # alpha_t_bar
 		self.optimizer_betas = optimizer_betas
 		self.prior_lambda = prior_lambda
-		self.contrastive_lambda = contrastive_lambda
+		self.learning_rate = learning_rate
 
-		self.denoiser = Denoiser(
-			self.max_step_size,
-			channel_size=latent_dim,
-			condition_embedding_dim=condition_dim,
+		self.autoencoder = Autoencoder()
+		state = torch.load(
+			autoencoder_checkpoint_path, map_location="cpu", weights_only=True
 		)
+		self.autoencoder.load_state_dict(state)
+		self.autoencoder.eval()
+		for param in self.autoencoder.parameters():
+			param.requires_grad = False
+
 		self.conditional_encoder = ConditionalEncoder(
 			hidden_size=condition_dim,
 			prior_output_dim=latent_dim,
 		)
+		self.denoiser = Denoiser(
+			noise_schedule_length=len(noise_schedule),
+			channel_size=latent_dim,
+			condition_embedding_dim=condition_dim,
+		)
+
+		betas = torch.tensor(noise_schedule, dtype=torch.float32)
+		alphas = 1.0 - betas
+		alphas_cumprod = torch.cumprod(alphas, dim=0)
+		alphas_cumprod_prev = torch.cat(
+			[torch.ones(1, dtype=torch.float32), alphas_cumprod[:-1]], dim=0
+		)
+		posterior_variance = (
+			betas * (1.0 - alphas_cumprod_prev) / (1.0 - alphas_cumprod)
+		)
+
+		self.register_buffer("betas", betas)
+		self.register_buffer("alphas", alphas)
+		self.register_buffer("alphas_cumprod", alphas_cumprod)
+		self.register_buffer("alphas_cumprod_prev", alphas_cumprod_prev)
+		self.register_buffer("sqrt_alphas_cumprod", torch.sqrt(alphas_cumprod))
+		self.register_buffer(
+			"sqrt_one_minus_alphas_cumprod", torch.sqrt(1.0 - alphas_cumprod)
+		)
+		self.register_buffer("sqrt_recip_alphas", torch.sqrt(1.0 / alphas))
+		self.register_buffer(
+			"posterior_variance", torch.clamp(posterior_variance, min=1e-20)
+		)
+
+	def _extract(
+		self, buffer: torch.Tensor, timesteps: torch.Tensor, like: torch.Tensor
+	):
+		values = buffer.gather(0, timesteps)
+		return values.reshape(-1, 1, 1).type_as(like)
+
+	@staticmethod
+	def _normalize_lyrics(lyrics) -> list[str]:
+		if isinstance(lyrics, list):
+			return lyrics
+		if isinstance(lyrics, tuple):
+			return list(lyrics)
+		raise TypeError("lyrics should be a list[str] or tuple[str, ...]")
+
+	def _unpack_batch(self, batch: dict):
+		source_mel = batch["source_mel_spectrogram"]
+		target_mel = batch["target_mel_spectrogram"]
+		source_lyrics = self._normalize_lyrics(batch["source_lyrics"])
+		target_lyrics = self._normalize_lyrics(batch["target_lyrics"])
+		return source_mel, target_mel, source_lyrics, target_lyrics
+
+	def _q_sample(
+		self, x_start: torch.Tensor, timesteps: torch.Tensor, noise: torch.Tensor
+	) -> torch.Tensor:
+		sqrt_alpha = self._extract(self.sqrt_alphas_cumprod, timesteps, x_start)
+		sqrt_one_minus = self._extract(
+			self.sqrt_one_minus_alphas_cumprod, timesteps, x_start
+		)
+		return sqrt_alpha * x_start + sqrt_one_minus * noise
+
+	def _prior_regularization(
+		self,
+		prior_mu: torch.Tensor,
+		prior_logvar: torch.Tensor,
+		target_latent: torch.Tensor,
+	):
+		target_summary = target_latent.mean(dim=-1).detach()
+		align_loss = F.mse_loss(prior_mu, target_summary)
+		kl = 0.5 * torch.mean(
+			torch.exp(prior_logvar) + prior_mu.pow(2) - 1.0 - prior_logvar
+		)
+		return align_loss + kl
 
 	def training_step(self, batch, batch_idx):
-		lyrics = batch["lyrics"]
-		gt_spectrogram = batch["mel_spectrogram"]
+		source_mel, target_mel, source_lyrics, target_lyrics = self._unpack_batch(batch)
 
-		for param in self.denoiser.parameters():
-			param.grad = None
+		with torch.no_grad():
+			target_latent = self.autoencoder.encode(target_mel)
 
-		for param in self.conditional_encoder.parameters():
-			param.grad = None
+		condition_embedding, prior_mu, prior_logvar = self.conditional_encoder(
+			source_lyrics=source_lyrics,
+			target_lyrics=target_lyrics,
+			source_mel=source_mel,
+		)
 
-		with torch.no_grad():  # frozen
-			latent = self.autoencoder.encode(gt_spectrogram)
+		batch_size = target_latent.shape[0]
+		timesteps = torch.randint(
+			0, self.betas.shape[0], (batch_size,), device=target_latent.device
+		)
+		noise = torch.randn_like(target_latent)
+		noisy_latent = self._q_sample(target_latent, timesteps, noise)
+		pred_noise = self.denoiser(noisy_latent, timesteps, condition_embedding)
 
-		step_idx = torch.randint(0, self.max_step_size, [1])
+		diffusion_loss = F.mse_loss(pred_noise, noise)
+		prior_loss = self._prior_regularization(prior_mu, prior_logvar, target_latent)
+		total_loss = diffusion_loss + (self.prior_lambda * prior_loss)
 
-		condition_embedding, prior = self.conditional_encoder(lyrics, gt_spectrogram)
-		# condition embedding shape : [B, Condition Dimension, Length]
-		# prior shape : [B, latent_dim]
-		prior_loss = nn.CrossEntropyLoss()(torch.mean(latent, dim=-1), prior)
-
-		noise_scale = self.noise_level[step_idx].unsqueeze(1).type_as(gt_spectrogram)
-		noise_scale_sqrt = noise_scale**0.5
-
-		noise = prior.unsqueeze(-1) + torch.randn_like(
-			latent
-		)  # epsilon sampling from N(\mu, I)
-		noisy_latent = (
-			noise_scale_sqrt * latent + (1.0 - noise_scale) ** 0.5 * noise
-		)  # x_t
-
-		predicted = self.denoiser(noisy_latent, step_idx, condition_embedding)
-		diff_loss = nn.MSELoss()(
-			noise, predicted.squeeze(1)
-		)  # diffusion loss (denoise loss)
-
-		final_loss = diff_loss + (self.prior_lambda * prior_loss)
-		self.log("train_loss", final_loss, on_step=True, prog_bar=True, logger=True)
-		return final_loss
+		self.log("train_loss", total_loss, on_step=True, prog_bar=True, logger=True)
+		self.log("train_diffusion_loss", diffusion_loss, on_step=True, logger=True)
+		self.log("train_prior_loss", prior_loss, on_step=True, logger=True)
+		return total_loss
 
 	def configure_optimizers(self):
-		optimizer = torch.optim.AdamW(
-			list(self.denoiser.parameters())
-			+ list(self.conditional_encoder.parameters()),
-			lr=2 * 1e-4,
+		return torch.optim.AdamW(
+			list(self.conditional_encoder.parameters())
+			+ list(self.denoiser.parameters()),
+			lr=self.learning_rate,
 			betas=self.optimizer_betas,
 			weight_decay=0.01,
 		)
-		return [optimizer]
+
+	def _generate_latent(
+		self,
+		source_mel: torch.Tensor,
+		source_lyrics: list[str],
+		target_lyrics: list[str],
+	):
+		with torch.no_grad():
+			reference_latent = self.autoencoder.encode(source_mel)
+
+		condition_embedding, prior_mu, _ = self.conditional_encoder(
+			source_lyrics=source_lyrics,
+			target_lyrics=target_lyrics,
+			source_mel=source_mel,
+		)
+		x = torch.randn_like(reference_latent) + prior_mu.unsqueeze(-1)
+
+		for step in range(self.betas.shape[0] - 1, -1, -1):
+			timesteps = torch.full(
+				(x.shape[0],),
+				step,
+				device=x.device,
+				dtype=torch.long,
+			)
+			beta_t = self._extract(self.betas, timesteps, x)
+			sqrt_recip_alpha_t = self._extract(self.sqrt_recip_alphas, timesteps, x)
+			sqrt_one_minus_alpha_cumprod_t = self._extract(
+				self.sqrt_one_minus_alphas_cumprod, timesteps, x
+			)
+
+			pred_noise = self.denoiser(x, timesteps, condition_embedding)
+			model_mean = sqrt_recip_alpha_t * (
+				x - (beta_t / sqrt_one_minus_alpha_cumprod_t) * pred_noise
+			)
+
+			if step > 0:
+				posterior_var_t = self._extract(self.posterior_variance, timesteps, x)
+				x = model_mean + torch.sqrt(posterior_var_t) * torch.randn_like(x)
+			else:
+				x = model_mean
+		return x
 
 	def validation_step(self, batch, batch_idx):
-		gt_spectrogram = batch["mel_spectrogram"]
-		lyrics = batch["lyrics"]
+		source_mel, target_mel, source_lyrics, target_lyrics = self._unpack_batch(batch)
 		with torch.no_grad():
-			pred_result = self.sample(gt_spectrogram, lyrics)
-			pred_result = pred_result.squeeze(1)  # [B, L]
-
-		# TODO: sample rates can be different among audio samples
-		mel_spectrogram_transform = torchaudio.transforms.MelSpectrogram(
-			sample_rate=batch["sample_rates"][0],
-			n_fft=2048,
-			hop_length=1024,
-			f_max=8000,
-		)
-		pred_mel_spectrogram = mel_spectrogram_transform(
-			pred_result.cpu()
-		)  # Transfrom only support cpu type tensor
-
-		spectrogram_mae = nn.L1Loss(reduction="mean")(
-			pred_mel_spectrogram[..., : gt_spectrogram.shape[-1]].type_as(
-				gt_spectrogram
-			),
-			gt_spectrogram,
-		)
-		self.log("val_loss", spectrogram_mae, on_step=True, prog_bar=True, logger=True)
-
-		return {
-			"loss": spectrogram_mae,
-			"pred": pred_result,
-		}
+			target_latent = self.autoencoder.encode(target_mel)
+			pred_latent = self._generate_latent(
+				source_mel, source_lyrics, target_lyrics
+			)
+			val_loss = F.l1_loss(pred_latent, target_latent)
+		self.log("val_loss", val_loss, on_step=False, on_epoch=True, prog_bar=True)
+		return {"loss": val_loss, "pred_latent": pred_latent}
 
 	def test_step(self, batch, batch_idx):
 		return self.validation_step(batch, batch_idx)
 
-	def forward(self, batch):
-		gt_spectrogram = batch["mel_spectrogram"]
-		lyrics = batch["lyrics"]
+	def sample(
+		self,
+		source_mel: torch.Tensor,
+		source_lyrics: list[str],
+		target_lyrics: list[str],
+	):
 		with torch.no_grad():
-			pred_result = self.sample(gt_spectrogram, lyrics)
-			pred_result = pred_result.squeeze(1)
-
-		return {
-			"pred": pred_result,
-		}
-
-	def denoise(self, latent, condition_embedding, prior):
-		x = prior.unsqueeze(-1) + torch.randn_like(latent)  # x_T # start with prior
-
-		# Reverse process
-		for step in range(len(self.noise_schedule) - 1, -1, -1):
-			if step > 0:
-				z = torch.randn_like(latent)
-				sigma = (
-					(1.0 - self.noise_level[step - 1])
-					/ (1.0 - self.noise_level[step])
-					* self.noise_schedule[step]
-				) ** 0.5
-			else:
-				z = torch.zeros_like(latent)
-				sigma = 0
-
-			c1 = 1 / ((1 - self.noise_schedule[step]) ** 0.5)
-			c2 = self.noise_schedule[step] / ((1 - self.noise_level[step]) ** 0.5)
-			x = c1 * (x - c2 * self.denoiser(x, step, condition_embedding)) + z * sigma
-			x = torch.clamp(x, -1.0, 1.0)
-
-		return x
-
-	def sample(self, gt_spectrogram, lyrics):
-		"""
-		Inference of the Songsuro model.
-
-		:return: The generated waveform.
-		"""
-		with torch.no_grad():
-			latent = self.autoencoder.encode(gt_spectrogram)
-			# The latent is from the autoencoder encoder
-			condition_embedding, prior = self.conditional_encoder(
-				lyrics, gt_spectrogram
+			pred_latent = self._generate_latent(
+				source_mel, source_lyrics, target_lyrics
 			)
-			x = self.denoise(latent, condition_embedding, prior)
-			# Now x is generated latent
-			decoded_result = self.autoencoder.decode(x)
-			return decoded_result
+			decoded = self.autoencoder.decode(pred_latent).squeeze(1)
+			return decoded
+
+	def forward(self, batch):
+		source_mel, _, source_lyrics, target_lyrics = self._unpack_batch(batch)
+		with torch.no_grad():
+			pred_audio = self.sample(source_mel, source_lyrics, target_lyrics)
+		return {"pred": pred_audio}

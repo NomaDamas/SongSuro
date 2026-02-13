@@ -62,12 +62,22 @@ class AIHubDataset(Dataset):
 
 		return {
 			"audio": audio,
+			"source_audio": audio,
+			"target_audio": audio,
 			"sample_rate": sample_rate,
 			"mel_spectrogram": mel_spectrogram,
+			"source_mel_spectrogram": mel_spectrogram,
+			"target_mel_spectrogram": mel_spectrogram,
 			"audio_filepath": wav_filepath,
+			"source_audio_filepath": wav_filepath,
+			"target_audio_filepath": wav_filepath,
 			"label_filepath": label_path,
 			"lyrics": lyrics,
+			"source_lyrics": lyrics,
+			"target_lyrics": lyrics,
 			"f0": f0,
+			"source_f0": f0,
+			"target_f0": f0,
 			"metadata": metadata,
 		}
 
