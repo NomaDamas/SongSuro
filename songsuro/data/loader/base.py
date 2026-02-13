@@ -57,10 +57,16 @@ class BaseDataLoader(DataLoader):
 
 		result = {
 			"audio": batch_audios,  # [Batch, Length]
+			"source_audio": batch_audios,  # [Batch, Length]
+			"target_audio": batch_audios,  # [Batch, Length]
 			"audio_lengths": torch.tensor(batch_audio_lengths),  # [B]
 			"sample_rates": torch.tensor(sample_rates),  # [B]
 			"mel_spectrogram": batch_mels,  # [B, C, L]
+			"source_mel_spectrogram": batch_mels,  # [B, C, L]
+			"target_mel_spectrogram": batch_mels,  # [B, C, L]
 			"f0": batch_f0s,  # [B, L]
+			"source_f0": batch_f0s,  # [B, L]
+			"target_f0": batch_f0s,  # [B, L]
 			"mel_spectrogram_lengths": torch.tensor(batch_mel_lengths),
 			"f0_lengths": torch.tensor(batch_mel_lengths),
 		}
@@ -68,7 +74,18 @@ class BaseDataLoader(DataLoader):
 		# Collate other data other than audio and sample rate
 		other_data = {}
 		for key in batch[0].keys():
-			if key not in ["audio", "sample_rate", "mel_spectrogram", "f0"]:
+			if key not in [
+				"audio",
+				"source_audio",
+				"target_audio",
+				"sample_rate",
+				"mel_spectrogram",
+				"source_mel_spectrogram",
+				"target_mel_spectrogram",
+				"f0",
+				"source_f0",
+				"target_f0",
+			]:
 				other_data[key] = default_collate([item[key] for item in batch])
 
 		result.update(other_data)

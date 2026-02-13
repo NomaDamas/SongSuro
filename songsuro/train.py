@@ -19,9 +19,14 @@ def train(
 	num_workers: int,
 	autoencoder_checkpoint_path: Union[Path, str],
 	checkpoint_path: Union[str, Path],
+	dataset_type: str = "aihub",
 ):
 	data = SongsuroDataModule(
-		train_root_dir, val_root_dir, batch_size=batch_size, num_workers=num_workers
+		train_root_dir,
+		val_root_dir,
+		batch_size=batch_size,
+		num_workers=num_workers,
+		dataset_type=dataset_type,
 	)
 
 	if not os.path.isdir(checkpoint_path):
@@ -68,6 +73,11 @@ def train(
 @click.option("--batch_size", type=int, default=32)
 @click.option("--num_workers", type=int, default=6)
 @click.option(
+	"--dataset_type",
+	type=click.Choice(["aihub", "pair"], case_sensitive=False),
+	default="aihub",
+)
+@click.option(
 	"--autoencoder_checkpoint_path",
 	type=click.Path(exists=True, dir_okay=False, file_okay=True),
 )
@@ -77,6 +87,7 @@ def main(
 	val_root_dir: Union[str, Path],
 	batch_size: int,
 	num_workers: int,
+	dataset_type: str,
 	autoencoder_checkpoint_path: Union[Path, str],
 	checkpoint_path: Union[str, Path],
 ):
@@ -87,6 +98,7 @@ def main(
 		num_workers,
 		autoencoder_checkpoint_path,
 		checkpoint_path,
+		dataset_type,
 	)
 
 

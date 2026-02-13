@@ -1,0 +1,27 @@
+# SongSuro lyrics-swap RL defaults
+experiment:
+  name: lyrics_swap_offline_pref_v1
+  language: en
+  num_candidates: 4
+
+optimization:
+  method: offline_preference
+  lambda_pref: 1.0
+  lambda_kl: 0.05
+  lambda_diff: 1.0
+  learning_rate: 0.0002
+
+reward_weights:
+  lyric: 0.5
+  timbre: 0.2
+  melody: 0.15
+  rhythm: 0.1
+  style_quality: 0.05
+
+thresholds:
+  min_asr_confidence: 0.7
+  max_clipping_ratio: 0.2
+  min_audio_quality: 0.5
+  min_timbre: 0.7
+  min_melody: 0.65
+  min_rhythm: 0.65
